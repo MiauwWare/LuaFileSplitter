@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import shutil
+from dataclasses import dataclass
+from typing import Iterable
+
+CLASS_RE = re.compile(r"^\s*---@class\s+")
+LOCAL_RE = re.compile(r"^\s*local\s+[A-Za-z_][A-Za-z0-9_]*\s*=")
+PART_FILE_RE = re.compile(r"\.part\d+\.lua$", re.IGNORECASE)
+
+
+class ComprehensiveHelpParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._subcommand_parsers: list[argparse.ArgumentParser] = []
+
+    def format_help(self) -> str:
+        help_text = super().format_help()
+        if not self._subcommand_parsers:
+            return help_text
+
+        sections: list[str] = [help_text.rstrip(), "\nAll subcommand arguments:\n"]
+        for subparser in self._subcommand_parsers:
+            sections.append(f"[{subparser.prog}]\n")
+            sections.append(subparser.format_help().rstrip())
+            sections.append("\n")
+        return "\n".join(sections).rstrip() + "\n"
+
+
+@dataclass(slots=True)
+class Block:
+    lines: list[str]
+    locals_count: int = 0
+
+
+def count_locals(lines: Iterable[str]) -> int:
+    return sum(1 for line in lines if LOCAL_RE.match(line))
+
+
+def parse_blocks(lines: list[str]) -> tuple[list[str], list[Block]]:
+    header: list[str] = []
+    blocks: list[Block] = []
+    current: Block | None = None
+    seen_first_class = False
+
+    for line in lines:
+        if CLASS_RE.match(line):
+            seen_first_class = True
+            if current is not None:
+                blocks.append(current)
+            current = Block(lines=[])
+
+        if not seen_first_class:
+            header.append(line)
+            continue
+
+        if current is None:
+            continue
+
+        current.lines.append(line)
+        if LOCAL_RE.match(line):
+            current.locals_count += 1
+
+    if current is not None:
+        blocks.append(current)
+
+    return header, blocks
+
+
+def build_split_parts(lines: list[str], max_locals: int) -> list[list[str]]:
+    if max_locals <= 0:
+        raise ValueError("max_locals must be greater than 0")
+
+    header, blocks = parse_blocks(lines)
+    if not blocks:
+        return []
+
+    parts: list[list[str]] = []
+    current_lines: list[str] = list(header)
+    current_locals = 0
+
+    for block in blocks:
+        would_exceed = (current_locals + block.locals_count) > max_locals
+        if would_exceed and current_locals > 0:
+            parts.append(current_lines)
+            current_lines = []
+            current_locals = 0
+
+        current_lines.extend(block.lines)
+        current_locals += block.locals_count
+
+    if current_lines:
+        parts.append(current_lines)
+
+    return parts
+
+
+def split_file_text(text: str, max_locals: int) -> list[str]:
+    if not text:
+        return []
+    lines = text.splitlines(keepends=True)
+    parts = build_split_parts(lines, max_locals)
+    return ["".join(part) for part in parts]
+
+
+def split_file(source_file: pathlib.Path, out_dir: pathlib.Path, max_locals: int) -> list[pathlib.Path]:
+    text = source_file.read_text(encoding="utf-8", errors="replace")
+    if not text:
+        return []
+
+    parts = split_file_text(text, max_locals)
+    if not parts:
+        return []
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    created: list[pathlib.Path] = []
+    base_name = source_file.stem
+
+    for idx, part_text in enumerate(parts, start=1):
+        out_path = out_dir / f"{base_name}.part{idx:02d}.lua"
+        out_path.write_text(part_text, encoding="utf-8", newline="\n")
+        created.append(out_path)
+
+    return created
+
+
+def should_skip_part_file(path: pathlib.Path, include_part_files: bool) -> bool:
+    if include_part_files:
+        return False
+    return PART_FILE_RE.search(path.name) is not None
+
+
+def command_single(args: argparse.Namespace) -> int:
+    source = pathlib.Path(args.source).expanduser().resolve()
+    out_dir = pathlib.Path(args.out_dir).expanduser().resolve()
+
+    if not source.exists():
+        raise FileNotFoundError(f"Source file not found: {source}")
+
+    created = split_file(source, out_dir, args.max_locals)
+    print(f"Wrote {len(created)} files:")
+    for path in created:
+        print(f"  {path}")
+    return 0
+
+
+def command_directory(args: argparse.Namespace) -> int:
+    root = pathlib.Path(args.root).expanduser().resolve()
+    out_root = pathlib.Path(args.out_root).expanduser().resolve()
+
+    if not root.exists() or not root.is_dir():
+        raise NotADirectoryError(f"Root directory not found: {root}")
+
+    scanned = 0
+    split_candidates = 0
+    written_files = 0
+    copied_files = 0
+
+    for src in root.rglob("*.lua"):
+        if should_skip_part_file(src, args.include_part_files):
+            continue
+
+        scanned += 1
+        text = src.read_text(encoding="utf-8", errors="replace")
+        if not text:
+            continue
+
+        line_list = text.splitlines(keepends=True)
+        local_count = count_locals(line_list)
+        rel_path = src.relative_to(root)
+        dst_file = out_root / rel_path
+
+        if local_count <= args.max_locals:
+            if args.dry_run:
+                print(f"[DRY-RUN] Would copy: {src} -> {dst_file}")
+                continue
+
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst_file)
+            copied_files += 1
+            continue
+
+        split_candidates += 1
+        rel_parent = src.parent.relative_to(root)
+        dst_dir = out_root / rel_parent
+
+        if args.dry_run:
+            print(f"[DRY-RUN] Would split: {src} (locals={local_count}) -> {dst_dir}")
+            continue
+
+        # Ensure out-root does not keep the unsplit original when this file is split.
+        if dst_file.exists():
+            dst_file.unlink()
+
+        parts = split_file(src, dst_dir, args.max_locals)
+        written_files += len(parts)
+        print(f"Split: {src} (locals={local_count}) -> {len(parts)} part(s)")
+
+    print("\nSummary")
+    print(f"  Scanned Lua files: {scanned}")
+    print(f"  Files needing split: {split_candidates}")
+    print(f"  Non-split files copied: {copied_files}")
+    print(f"  Output part files written: {written_files}")
+    if args.dry_run:
+        print("  Dry-run mode: no files were written")
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = ComprehensiveHelpParser(
+        description="Split large Lua type stubs/files by local-variable declaration thresholds."
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    single = subparsers.add_parser("single", help="Split a single Lua file")
+    single.add_argument("--source", required=True, help="Path to source Lua file, e.g. Engine.lua")
+    single.add_argument("--out-dir", required=True, help="Directory where split files are written")
+    single.add_argument(
+        "--max-locals",
+        type=int,
+        default=180,
+        help="Maximum local declarations per output file (default: 180)",
+    )
+    single.set_defaults(handler=command_single)
+
+    directory = subparsers.add_parser("directory", help="Scan a directory and split files recursively")
+    directory.add_argument("--root", required=True, help="Root directory to scan recursively")
+    directory.add_argument(
+        "--out-root",
+        required=True,
+        help="Output root where split files are written, preserving relative structure",
+    )
+    directory.add_argument(
+        "--max-locals",
+        type=int,
+        default=180,
+        help="Split threshold for local declarations (default: 180)",
+    )
+    directory.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be split without writing files",
+    )
+    directory.add_argument(
+        "--include-part-files",
+        action="store_true",
+        help="Also process files already named *.partNN.lua",
+    )
+    directory.set_defaults(handler=command_directory)
+
+    parser._subcommand_parsers = [single, directory]
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.handler(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
