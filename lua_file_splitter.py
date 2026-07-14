@@ -7,27 +7,11 @@ import shutil
 from dataclasses import dataclass
 from typing import Iterable
 
+from stub_cli_common import confirm_in_place_or_abort
+
 CLASS_RE = re.compile(r"^\s*---@class\s+")
 LOCAL_RE = re.compile(r"^\s*local\s+[A-Za-z_][A-Za-z0-9_]*\s*=")
 PART_FILE_RE = re.compile(r"\.part\d+\.lua$", re.IGNORECASE)
-
-
-class ComprehensiveHelpParser(argparse.ArgumentParser):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._subcommand_parsers: list[argparse.ArgumentParser] = []
-
-    def format_help(self) -> str:
-        help_text = super().format_help()
-        if not self._subcommand_parsers:
-            return help_text
-
-        sections: list[str] = [help_text.rstrip(), "\nAll subcommand arguments:\n"]
-        for subparser in self._subcommand_parsers:
-            sections.append(f"[{subparser.prog}]\n")
-            sections.append(subparser.format_help().rstrip())
-            sections.append("\n")
-        return "\n".join(sections).rstrip() + "\n"
 
 
 @dataclass(slots=True)
@@ -133,26 +117,50 @@ def should_skip_part_file(path: pathlib.Path, include_part_files: bool) -> bool:
     return PART_FILE_RE.search(path.name) is not None
 
 
-def command_single(args: argparse.Namespace) -> int:
-    source = pathlib.Path(args.source).expanduser().resolve()
-    out_dir = pathlib.Path(args.out_dir).expanduser().resolve()
+def resolve_output_root(in_path: pathlib.Path, out_path: pathlib.Path | None) -> tuple[pathlib.Path, bool]:
+    in_path = in_path.expanduser().resolve()
 
-    if not source.exists():
-        raise FileNotFoundError(f"Source file not found: {source}")
+    if out_path is None:
+        return in_path, True
 
-    created = split_file(source, out_dir, args.max_locals)
-    print(f"Wrote {len(created)} files:")
-    for path in created:
-        print(f"  {path}")
+    out_path = out_path.expanduser().resolve()
+    if in_path.is_file():
+        if out_path.exists() and out_path.is_file():
+            raise ValueError("Output must be a directory when input is a file")
+        return out_path, False
+
+    if in_path.is_dir():
+        if out_path.exists() and out_path.is_file():
+            raise ValueError("Output must be a directory when input is a directory")
+        return out_path, False
+
+    raise FileNotFoundError(f"Input path not found: {in_path}")
+
+
+def run_single(source: pathlib.Path, out_root: pathlib.Path, max_locals: int, dry_run: bool, in_place: bool) -> int:
+    if not source.exists() or not source.is_file():
+        raise FileNotFoundError(f"Input file not found: {source}")
+
+    out_dir = out_root if out_root.is_dir() or not out_root.suffix else out_root.parent
+
+    text = source.read_text(encoding="utf-8", errors="replace")
+    local_count = count_locals(text.splitlines(keepends=True))
+
+    if dry_run:
+        print(f"[DRY-RUN] Would split: {source} (locals={local_count}) -> {out_dir}")
+        return 0
+
+    parts = split_file(source, out_dir, max_locals)
+    if in_place and parts:
+        source.unlink()
+
+    print(f"Split: {source} (locals={local_count}) -> {len(parts)} part(s)")
     return 0
 
 
-def command_directory(args: argparse.Namespace) -> int:
-    root = pathlib.Path(args.root).expanduser().resolve()
-    out_root = pathlib.Path(args.out_root).expanduser().resolve()
-
+def run_directory(root: pathlib.Path, out_root: pathlib.Path, max_locals: int, dry_run: bool, include_part_files: bool, in_place: bool) -> int:
     if not root.exists() or not root.is_dir():
-        raise NotADirectoryError(f"Root directory not found: {root}")
+        raise NotADirectoryError(f"Input directory not found: {root}")
 
     scanned = 0
     split_candidates = 0
@@ -160,7 +168,7 @@ def command_directory(args: argparse.Namespace) -> int:
     copied_files = 0
 
     for src in root.rglob("*.lua"):
-        if should_skip_part_file(src, args.include_part_files):
+        if should_skip_part_file(src, include_part_files):
             continue
 
         scanned += 1
@@ -170,11 +178,21 @@ def command_directory(args: argparse.Namespace) -> int:
 
         line_list = text.splitlines(keepends=True)
         local_count = count_locals(line_list)
-        rel_path = src.relative_to(root)
-        dst_file = out_root / rel_path
 
-        if local_count <= args.max_locals:
-            if args.dry_run:
+        if in_place:
+            dst_file = src
+            dst_dir = src.parent
+        else:
+            rel_path = src.relative_to(root)
+            dst_file = out_root / rel_path
+            rel_parent = src.parent.relative_to(root)
+            dst_dir = out_root / rel_parent
+
+        if local_count <= max_locals:
+            if in_place:
+                continue
+
+            if dry_run:
                 print(f"[DRY-RUN] Would copy: {src} -> {dst_file}")
                 continue
 
@@ -184,19 +202,20 @@ def command_directory(args: argparse.Namespace) -> int:
             continue
 
         split_candidates += 1
-        rel_parent = src.parent.relative_to(root)
-        dst_dir = out_root / rel_parent
 
-        if args.dry_run:
+        if dry_run:
             print(f"[DRY-RUN] Would split: {src} (locals={local_count}) -> {dst_dir}")
             continue
 
-        # Ensure out-root does not keep the unsplit original when this file is split.
-        if dst_file.exists():
+        if not in_place and dst_file.exists():
             dst_file.unlink()
 
-        parts = split_file(src, dst_dir, args.max_locals)
+        parts = split_file(src, dst_dir, max_locals)
         written_files += len(parts)
+
+        if in_place and parts:
+            src.unlink()
+
         print(f"Split: {src} (locals={local_count}) -> {len(parts)} part(s)")
 
     print("\nSummary")
@@ -204,64 +223,52 @@ def command_directory(args: argparse.Namespace) -> int:
     print(f"  Files needing split: {split_candidates}")
     print(f"  Non-split files copied: {copied_files}")
     print(f"  Output part files written: {written_files}")
-    if args.dry_run:
+    if dry_run:
         print("  Dry-run mode: no files were written")
 
     return 0
 
 
+def run(args: argparse.Namespace) -> int:
+    in_path = pathlib.Path(args.in_path).expanduser().resolve()
+    out_root, in_place = resolve_output_root(in_path, args.out_path)
+
+    if in_place and not args.dry_run:
+        confirm_in_place_or_abort(
+            "WARNING: No output path provided. This will modify files in place and may delete original unsplit files when split parts are created."
+        )
+
+    if in_path.is_file():
+        return run_single(in_path, out_root, args.max_locals, args.dry_run, in_place)
+
+    return run_directory(in_path, out_root, args.max_locals, args.dry_run, args.include_part_files, in_place)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = ComprehensiveHelpParser(
-        description="Split large Lua type stubs/files by local-variable declaration thresholds."
+    parser = argparse.ArgumentParser(
+        description="Split large Lua type stubs/files by local-variable declaration thresholds with auto file/directory input."
     )
-
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    single = subparsers.add_parser("single", help="Split a single Lua file")
-    single.add_argument("--source", required=True, help="Path to source Lua file, e.g. Engine.lua")
-    single.add_argument("--out-dir", required=True, help="Directory where split files are written")
-    single.add_argument(
+    parser.add_argument("in_path", help="Input Lua file or directory")
+    parser.add_argument("out_path", nargs="?", type=pathlib.Path, help="Optional output directory")
+    parser.add_argument(
         "--max-locals",
         type=int,
         default=180,
         help="Maximum local declarations per output file (default: 180)",
     )
-    single.set_defaults(handler=command_single)
-
-    directory = subparsers.add_parser("directory", help="Scan a directory and split files recursively")
-    directory.add_argument("--root", required=True, help="Root directory to scan recursively")
-    directory.add_argument(
-        "--out-root",
-        required=True,
-        help="Output root where split files are written, preserving relative structure",
-    )
-    directory.add_argument(
-        "--max-locals",
-        type=int,
-        default=180,
-        help="Split threshold for local declarations (default: 180)",
-    )
-    directory.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show what would be split without writing files",
-    )
-    directory.add_argument(
+    parser.add_argument("--dry-run", action="store_true", help="Show what would be written without writing files")
+    parser.add_argument(
         "--include-part-files",
         action="store_true",
         help="Also process files already named *.partNN.lua",
     )
-    directory.set_defaults(handler=command_directory)
-
-    parser._subcommand_parsers = [single, directory]
-
     return parser
 
 
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    return args.handler(args)
+    return run(args)
 
 
 if __name__ == "__main__":
